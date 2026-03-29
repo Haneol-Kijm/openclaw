@@ -6,6 +6,7 @@ import { runMessageAction } from "../../infra/outbound/message-action-runner.js"
 import { maybeApplyTtsToPayload } from "../../tts/tts.js";
 import type { FinalizedMsgContext } from "../templating.js";
 import type { ReplyPayload } from "../types.js";
+import { resolveAcpProjectionSettings, type AcpDeliveryMode } from "./acp-stream-settings.js";
 import type { ReplyDispatcher, ReplyDispatchKind } from "./reply-dispatcher.js";
 import { routeReply } from "./route-reply.js";
 
@@ -32,11 +33,15 @@ function shouldTreatDeliveredTextAsVisible(params: {
   channel: string | undefined;
   kind: ReplyDispatchKind;
   text: string | undefined;
+  deliveryMode: AcpDeliveryMode;
 }): boolean {
   if (!params.text?.trim()) {
     return false;
   }
   if (params.kind === "final") {
+    return true;
+  }
+  if (params.kind === "block" && params.deliveryMode === "live") {
     return true;
   }
   return normalizeDeliveryChannel(params.channel) === "telegram";
@@ -46,8 +51,12 @@ function shouldSuppressPlainTextBlockDelivery(params: {
   channel: string | undefined;
   kind: ReplyDispatchKind;
   payload: ReplyPayload;
+  deliveryMode: AcpDeliveryMode;
 }): boolean {
   if (params.kind !== "block") {
+    return false;
+  }
+  if (params.deliveryMode !== "final_only") {
     return false;
   }
   if (normalizeDeliveryChannel(params.channel) === "telegram") {
@@ -157,6 +166,7 @@ export function createAcpDispatchDeliveryCoordinator(params: {
   };
   const directChannel = normalizeDeliveryChannel(params.ctx.Provider ?? params.ctx.Surface);
   const routedChannel = normalizeDeliveryChannel(params.originatingChannel);
+  const deliveryMode = resolveAcpProjectionSettings(params.cfg).deliveryMode;
 
   const settleDirectVisibleText = async () => {
     if (state.settledDirectVisibleText || state.queuedDirectVisibleTextDeliveries === 0) {
@@ -264,6 +274,7 @@ export function createAcpDispatchDeliveryCoordinator(params: {
           channel: routedChannel,
           kind,
           payload: ttsPayload,
+          deliveryMode,
         })
       ) {
         return true;
@@ -273,6 +284,7 @@ export function createAcpDispatchDeliveryCoordinator(params: {
         channel: routedChannel,
         kind,
         text: ttsPayload.text,
+        deliveryMode,
       });
       const routedPayloadKey = createRoutedPayloadKey({
         channel: routedChannel,
@@ -330,12 +342,14 @@ export function createAcpDispatchDeliveryCoordinator(params: {
       channel: directChannel,
       kind,
       text: ttsPayload.text,
+      deliveryMode,
     });
     if (
       shouldSuppressPlainTextBlockDelivery({
         channel: directChannel,
         kind,
         payload: ttsPayload,
+        deliveryMode,
       })
     ) {
       return true;
