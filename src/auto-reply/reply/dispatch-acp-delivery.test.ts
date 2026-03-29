@@ -11,8 +11,16 @@ const ttsMocks = vi.hoisted(() => ({
   }),
 }));
 
+const routeMocks = vi.hoisted(() => ({
+  routeReply: vi.fn(async (_params: unknown) => ({ ok: true, messageId: "mock" })),
+}));
+
 vi.mock("../../tts/tts.js", () => ({
   maybeApplyTtsToPayload: (params: unknown) => ttsMocks.maybeApplyTtsToPayload(params),
+}));
+
+vi.mock("./route-reply.js", () => ({
+  routeReply: (params: unknown) => routeMocks.routeReply(params),
 }));
 
 function createDispatcher(): ReplyDispatcher {
@@ -43,6 +51,32 @@ function createCoordinator(onReplyStart?: (...args: unknown[]) => Promise<void>)
 }
 
 describe("createAcpDispatchDeliveryCoordinator", () => {
+  it("deduplicates identical routed discord replies within a turn", async () => {
+    routeMocks.routeReply.mockReset();
+    routeMocks.routeReply.mockResolvedValue({ ok: true, messageId: "mock" });
+
+    const coordinator = createAcpDispatchDeliveryCoordinator({
+      cfg: createAcpTestConfig(),
+      ctx: buildTestCtx({
+        Provider: "discord",
+        Surface: "discord",
+        SessionKey: "agent:codex-acp:session-1",
+      }),
+      dispatcher: createDispatcher(),
+      inboundAudio: false,
+      shouldRouteToOriginating: true,
+      originatingChannel: "discord",
+      originatingTo: "channel:abc",
+    });
+
+    await coordinator.deliver("final", { text: "hello" }, { skipTts: true });
+    await coordinator.deliver("final", { text: "hello" }, { skipTts: true });
+
+    expect(routeMocks.routeReply).toHaveBeenCalledTimes(1);
+    expect(coordinator.hasDeliveredFinalReply()).toBe(true);
+    expect(coordinator.getRoutedCounts().final).toBe(1);
+  });
+
   it("bypasses TTS when skipTts is requested", async () => {
     const dispatcher = createDispatcher();
     const coordinator = createAcpDispatchDeliveryCoordinator({
@@ -132,6 +166,26 @@ describe("createAcpDispatchDeliveryCoordinator", () => {
     expect(coordinator.hasDeliveredVisibleText()).toBe(false);
     expect(coordinator.hasFailedVisibleTextDelivery()).toBe(false);
     expect(coordinator.getRoutedCounts().block).toBe(0);
+  });
+
+  it("suppresses non-telegram direct plain-text block delivery", async () => {
+    const dispatcher = createDispatcher();
+    const coordinator = createAcpDispatchDeliveryCoordinator({
+      cfg: createAcpTestConfig(),
+      ctx: buildTestCtx({
+        Provider: "discord",
+        Surface: "discord",
+        SessionKey: "agent:codex-acp:session-1",
+      }),
+      dispatcher,
+      inboundAudio: false,
+      shouldRouteToOriginating: false,
+    });
+
+    await coordinator.deliver("block", { text: "hello" }, { skipTts: true });
+
+    expect(dispatcher.sendBlockReply).not.toHaveBeenCalled();
+    expect(dispatcher.sendFinalReply).not.toHaveBeenCalled();
   });
 
   it("tracks failed visible telegram block delivery separately", async () => {

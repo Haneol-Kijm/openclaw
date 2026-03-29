@@ -42,6 +42,27 @@ function shouldTreatDeliveredTextAsVisible(params: {
   return normalizeDeliveryChannel(params.channel) === "telegram";
 }
 
+function shouldSuppressPlainTextBlockDelivery(params: {
+  channel: string | undefined;
+  kind: ReplyDispatchKind;
+  payload: ReplyPayload;
+}): boolean {
+  if (params.kind !== "block") {
+    return false;
+  }
+  if (normalizeDeliveryChannel(params.channel) === "telegram") {
+    return false;
+  }
+  const hasText = Boolean(params.payload.text?.trim());
+  const hasStructuredPayload =
+    Boolean(params.payload.mediaUrl) ||
+    Boolean(params.payload.mediaUrls?.length) ||
+    Boolean(params.payload.interactive) ||
+    Boolean(params.payload.btw) ||
+    Boolean(params.payload.channelData);
+  return hasText && !hasStructuredPayload;
+}
+
 type AcpDispatchDeliveryState = {
   startedReplyLifecycle: boolean;
   accumulatedBlockText: string;
@@ -52,6 +73,7 @@ type AcpDispatchDeliveryState = {
   queuedDirectVisibleTextDeliveries: number;
   settledDirectVisibleText: boolean;
   routedCounts: Record<ReplyDispatchKind, number>;
+  routedPayloadKeys: Set<string>;
   toolMessageByCallId: Map<string, ToolMessageHandle>;
 };
 
@@ -71,6 +93,38 @@ export type AcpDispatchDeliveryCoordinator = {
   getRoutedCounts: () => Record<ReplyDispatchKind, number>;
   applyRoutedCounts: (counts: Record<ReplyDispatchKind, number>) => void;
 };
+
+function createRoutedPayloadKey(params: {
+  channel: string | undefined;
+  to: string | undefined;
+  kind: ReplyDispatchKind;
+  payload: ReplyPayload;
+}): string | null {
+  if (params.kind === "tool") {
+    return null;
+  }
+  const channel = normalizeDeliveryChannel(params.channel);
+  const to = params.to?.trim();
+  if (!channel || !to) {
+    return null;
+  }
+  return JSON.stringify({
+    channel,
+    to,
+    kind: params.kind,
+    text: params.payload.text ?? "",
+    mediaUrl: params.payload.mediaUrl ?? "",
+    mediaUrls: params.payload.mediaUrls ?? [],
+    interactive: params.payload.interactive ?? null,
+    btw: params.payload.btw ?? null,
+    replyToId: params.payload.replyToId ?? null,
+    audioAsVoice: params.payload.audioAsVoice ?? false,
+    isError: params.payload.isError ?? false,
+    isReasoning: params.payload.isReasoning ?? false,
+    isCompactionNotice: params.payload.isCompactionNotice ?? false,
+    channelData: params.payload.channelData ?? null,
+  });
+}
 
 export function createAcpDispatchDeliveryCoordinator(params: {
   cfg: OpenClawConfig;
@@ -98,6 +152,7 @@ export function createAcpDispatchDeliveryCoordinator(params: {
       block: 0,
       final: 0,
     },
+    routedPayloadKeys: new Set(),
     toolMessageByCallId: new Map(),
   };
   const directChannel = normalizeDeliveryChannel(params.ctx.Provider ?? params.ctx.Surface);
@@ -204,11 +259,33 @@ export function createAcpDispatchDeliveryCoordinator(params: {
         }
       }
 
+      if (
+        shouldSuppressPlainTextBlockDelivery({
+          channel: routedChannel,
+          kind,
+          payload: ttsPayload,
+        })
+      ) {
+        return true;
+      }
+
       const tracksVisibleText = shouldTreatDeliveredTextAsVisible({
         channel: routedChannel,
         kind,
         text: ttsPayload.text,
       });
+      const routedPayloadKey = createRoutedPayloadKey({
+        channel: routedChannel,
+        to: params.originatingTo,
+        kind,
+        payload: ttsPayload,
+      });
+      if (routedPayloadKey && state.routedPayloadKeys.has(routedPayloadKey)) {
+        logVerbose(
+          `dispatch-acp: suppressed duplicate routed ${kind} payload for ${routedChannel ?? "unknown"}:${params.originatingTo}`,
+        );
+        return true;
+      }
       const result = await routeReply({
         payload: ttsPayload,
         channel: params.originatingChannel,
@@ -242,6 +319,9 @@ export function createAcpDispatchDeliveryCoordinator(params: {
       if (tracksVisibleText) {
         state.deliveredVisibleText = true;
       }
+      if (routedPayloadKey) {
+        state.routedPayloadKeys.add(routedPayloadKey);
+      }
       state.routedCounts[kind] += 1;
       return true;
     }
@@ -251,6 +331,15 @@ export function createAcpDispatchDeliveryCoordinator(params: {
       kind,
       text: ttsPayload.text,
     });
+    if (
+      shouldSuppressPlainTextBlockDelivery({
+        channel: directChannel,
+        kind,
+        payload: ttsPayload,
+      })
+    ) {
+      return true;
+    }
     const delivered =
       kind === "tool"
         ? params.dispatcher.sendToolResult(ttsPayload)
